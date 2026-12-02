@@ -351,6 +351,58 @@ impl Connection {
         self.loss.in_flight_packets()
     }
 
+    /// Number of stream identities still held. A reclaimed identity disappears
+    /// from both stream maps and from the round-robin scheduler.
+    pub fn active_stream_count(&self) -> usize {
+        self.recv_streams
+            .keys()
+            .chain(self.send_streams.keys())
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    }
+
+    /// Reclaims every stream whose send and receive directions have both
+    /// reached a terminal state. Half-closed streams, streams still accepting
+    /// peer data, and streams with unacknowledged send state are retained.
+    pub fn reclaim_finished_streams(&mut self) -> u64 {
+        let candidates: Vec<u64> = self
+            .recv_streams
+            .keys()
+            .chain(self.send_streams.keys())
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut reclaimed = 0;
+        for stream_id in candidates {
+            // A direction that was never materialized on this connection has
+            // no state to preserve: treat it as settled. A direction that
+            // exists and is still Open/FinQueued/FinSent blocks reclamation,
+            // so an active half-closed stream keeps its identity and credit.
+            let recv_terminal = self
+                .recv_streams
+                .get(&stream_id)
+                .map(|stream| stream.receive_terminal())
+                .unwrap_or(true);
+            let send_terminal = self
+                .send_streams
+                .get(&stream_id)
+                .map(|stream| stream.send_terminal())
+                .unwrap_or(true);
+            if !recv_terminal || !send_terminal {
+                continue;
+            }
+            self.send_streams.remove(&stream_id);
+            self.recv_streams.remove(&stream_id);
+            self.stream_round_robin.retain(|id| *id != stream_id);
+            self.send_flow.reclaim_stream(stream_id);
+            self.receive_flow.reclaim_stream(stream_id);
+            reclaimed += 1;
+        }
+        reclaimed
+    }
+
     fn handle_frame(&mut self, frame: Frame, now_micros: u64) -> Result<()> {
         match frame {
             Frame::Ping => Ok(()),
@@ -408,21 +460,37 @@ impl Connection {
                 code,
                 final_size,
             } => {
+                let already_finished = self
+                    .recv_streams
+                    .get(&stream_id)
+                    .map(|stream| stream.finished())
+                    .unwrap_or(false);
                 let mut staged = self.ensure_recv_stream(stream_id).clone();
                 let remaining = staged.reset(code, final_size)?;
                 if remaining > 0 {
                     self.receive_flow.authorize(stream_id, final_size, remaining)?;
                 }
                 self.recv_streams.insert(stream_id, staged);
-                self.events.push_back(ConnectionEvent::StreamReset {
-                    stream_id,
-                    code,
-                    final_size,
-                });
+                // A reset that loses the race with complete delivery is
+                // swallowed: application-visible bytes and the finished event
+                // remain the surviving outcome.
+                if !already_finished {
+                    self.events.push_back(ConnectionEvent::StreamReset {
+                        stream_id,
+                        code,
+                        final_size,
+                    });
+                }
                 Ok(())
             }
             Frame::StopSending { stream_id, code } => {
-                let final_size = self.ensure_send_stream(stream_id).reset(code)?;
+                let stream = self.ensure_send_stream(stream_id);
+                if stream.lifecycle().send.is_finished() {
+                    // All data and the FIN were already acknowledged. A late
+                    // STOP_SENDING cannot overturn the completed send result.
+                    return Ok(());
+                }
+                let final_size = stream.reset(code)?;
                 self.control_queue.push_back(Frame::ResetStream {
                     stream_id,
                     code,
@@ -491,6 +559,14 @@ impl Connection {
         self.recv_streams.entry(stream_id).or_insert_with(|| {
             RecvStream::new(stream_id, maximum_ranges, maximum_hole_bytes)
         })
+    }
+
+    #[cfg(test)]
+    fn send_stream_terminal(&self, stream_id: u64) -> bool {
+        self.send_streams
+            .get(&stream_id)
+            .map(|stream| stream.send_terminal())
+            .unwrap_or(false)
     }
 
     fn restore_lost_frame(&mut self, frame: SentFrame) -> Result<()> {
@@ -642,5 +718,174 @@ mod tests {
         ));
         assert_eq!(right.read_stream(live, 100).unwrap().data, b"survives");
         assert_eq!(right.state(), &ConnectionState::Active);
+    }
+
+    fn drain_to_idle(left: &mut Connection, right: &mut Connection, mut now: u64) {
+        for _ in 0..200 {
+            let mut progressed = false;
+            if let Some(packet) = left.poll_transmit(now).unwrap() {
+                right.receive_datagram(&packet, now + 10).unwrap();
+                progressed = true;
+            }
+            if let Some(packet) = right.poll_transmit(now + 20).unwrap() {
+                left.receive_datagram(&packet, now + 30).unwrap();
+                progressed = true;
+            }
+            now += 100_000;
+            if !progressed {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn half_close_send_keeps_receiving_peer_data_on_same_stream() {
+        let config = SessionConfig::default();
+        let mut left = Connection::new(101, config.clone());
+        let mut right = Connection::new(101, config);
+        let stream = left.open_stream().unwrap();
+        // Left finishes its send direction while still expecting data back.
+        left.write_stream(stream, b"request").unwrap();
+        left.finish_stream(stream).unwrap();
+        pump(&mut left, &mut right, 0);
+        let echoed = right.read_stream(stream, 100).unwrap();
+        assert_eq!(echoed.data, b"request");
+        assert!(echoed.finished);
+        right.write_stream(stream, b"response-body").unwrap();
+        right.finish_stream(stream).unwrap();
+        drain_to_idle(&mut left, &mut right, 1_000_000);
+        let mut reply = Vec::new();
+        loop {
+            let read = left.read_stream(stream, 64).unwrap();
+            let done = read.finished;
+            reply.extend(read.data);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(reply, b"response-body");
+        // Left's own send direction stays finished while receive completes.
+        assert!(left.send_stream_terminal(stream));
+        assert_eq!(left.state(), &ConnectionState::Active);
+    }
+
+    #[test]
+    fn reclamation_waits_for_both_directions() {
+        let config = SessionConfig::default();
+        let mut left = Connection::new(102, config.clone());
+        let mut right = Connection::new(102, config);
+        let stream = left.open_stream().unwrap();
+        left.write_stream(stream, b"done").unwrap();
+        left.finish_stream(stream).unwrap();
+        drain_to_idle(&mut left, &mut right, 0);
+        // Receiver side finishes as soon as the full payload lands.
+        assert_eq!(right.read_stream(stream, 100).unwrap().data, b"done");
+        // Before the sender's FIN is acknowledged, neither side may reclaim.
+        assert!(right.active_stream_count() >= 1);
+        drain_to_idle(&mut left, &mut right, 10_000_000);
+        assert!(left.send_stream_terminal(stream));
+        let removed_left = left.reclaim_finished_streams();
+        let removed_right = right.reclaim_finished_streams();
+        assert_eq!(removed_left, 1);
+        assert_eq!(removed_right, 1);
+        assert_eq!(left.active_stream_count(), 0);
+        assert_eq!(right.active_stream_count(), 0);
+        assert!(!left.stream_ids().contains(&stream));
+    }
+
+    #[test]
+    fn racing_reset_after_finished_delivery_preserves_bytes() {
+        let config = SessionConfig::default();
+        let mut left = Connection::new(103, config.clone());
+        let mut right = Connection::new(103, config);
+        let stream = left.open_stream().unwrap();
+        left.write_stream(stream, b"payload").unwrap();
+        left.finish_stream(stream).unwrap();
+        drain_to_idle(&mut left, &mut right, 0);
+        assert_eq!(right.read_stream(stream, 100).unwrap().data, b"payload");
+        // A reset arriving after the finished payload with the same final size.
+        left.reset_stream(stream, 9).unwrap();
+        drain_to_idle(&mut left, &mut right, 1_000_000);
+        let read = right.read_stream(stream, 100).unwrap();
+        assert!(read.finished);
+        assert_eq!(read.reset_code, None);
+        // No reset event survived the race.
+        assert!(right
+            .drain_events()
+            .iter()
+            .all(|event| !matches!(
+                event,
+                ConnectionEvent::StreamReset { stream_id: sid, .. } if *sid == stream
+            )));
+    }
+
+    #[test]
+    fn stop_sending_after_finished_send_does_not_emit_reset() {
+        let config = SessionConfig::default();
+        let mut left = Connection::new(104, config.clone());
+        let mut right = Connection::new(104, config);
+        let stream = left.open_stream().unwrap();
+        left.write_stream(stream, b"complete").unwrap();
+        left.finish_stream(stream).unwrap();
+        drain_to_idle(&mut left, &mut right, 0);
+        assert!(left.send_stream_terminal(stream));
+        right.stop_sending(stream, 5).unwrap();
+        drain_to_idle(&mut left, &mut right, 1_000_000);
+        assert!(left.send_stream_terminal(stream));
+        assert!(!left
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, ConnectionEvent::StreamReset { .. })));
+        assert_eq!(left.state(), &ConnectionState::Active);
+    }
+
+    #[test]
+    fn half_closed_bidi_stream_is_never_reclaimed_early() {
+        let config = SessionConfig::default();
+        let mut left = Connection::new(105, config.clone());
+        let mut right = Connection::new(105, config);
+        let stream = left.open_stream().unwrap();
+        left.write_stream(stream, b"half").unwrap();
+        left.finish_stream(stream).unwrap();
+        // Right establishes the reverse direction and sends one byte, so left
+        // now holds both a terminal send half and an active receive half.
+        right.write_stream(stream, b"r").unwrap();
+        drain_to_idle(&mut left, &mut right, 0);
+        assert!(left.send_stream_terminal(stream));
+        assert_eq!(left.reclaim_finished_streams(), 0);
+        assert_eq!(left.active_stream_count(), 1);
+
+        // Finishing the reverse direction lets the receive half terminate too.
+        right.finish_stream(stream).unwrap();
+        drain_to_idle(&mut left, &mut right, 1_000_000);
+        let mut reverse = Vec::new();
+        loop {
+            let read = left.read_stream(stream, 64).unwrap();
+            let done = read.finished;
+            reverse.extend(read.data);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(reverse, b"r");
+        assert_eq!(left.reclaim_finished_streams(), 1);
+        assert_eq!(left.active_stream_count(), 0);
+    }
+
+    #[test]
+    fn repeated_reclaim_is_a_stable_noop() {
+        let config = SessionConfig::default();
+        let mut left = Connection::new(106, config.clone());
+        let mut right = Connection::new(106, config);
+        let stream = left.open_stream().unwrap();
+        left.write_stream(stream, b"z").unwrap();
+        left.finish_stream(stream).unwrap();
+        drain_to_idle(&mut left, &mut right, 0);
+        right.read_stream(stream, 64).unwrap();
+        drain_to_idle(&mut left, &mut right, 10_000_000);
+        assert_eq!(left.reclaim_finished_streams(), 1);
+        assert_eq!(left.reclaim_finished_streams(), 0);
+        assert_eq!(right.reclaim_finished_streams(), 1);
+        assert_eq!(right.reclaim_finished_streams(), 0);
     }
 }

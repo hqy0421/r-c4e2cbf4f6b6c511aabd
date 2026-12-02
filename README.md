@@ -36,5 +36,16 @@ The client accepts `--drop 1,3` to discard selected outbound packet numbers. The
 
 `fixtures/v1-stream-packet.hex` stores the exact bytes of a real legacy packet generated through the production v1 encoder; the compatibility test decodes those bytes with the normal packet decoder. Version two length-prefixes every frame so unknown or malformed boundaries cannot consume the following control frame. The test suite also exposes deterministic loss, duplicate overlap, conflicting overlap, flow-limit, half-close, reset and connection-close paths.
 
+### Independent stream directions
+
+Each stream tracks its send and receive directions through separate lifecycle states, so terminating one direction never disturbs the other or the connection:
+
+- a local FIN closes only the send direction; the peer's subsequent data on the same stream is still delivered in order, including when the FIN and the final bytes arrive in separate packets;
+- a retransmitted FIN must carry the same final size; a conflicting size is rejected as `FinalSizeChanged` and cannot move the recorded extent;
+- a RESET_STREAM that loses the race with a fully delivered FIN is swallowed rather than overwriting the finished bytes, while a reset that contradicts the final size remains a protocol error;
+- either direction being reset leaves the other direction's already-recorded result intact, and late ACK or loss evidence after a reset settles idempotently instead of erroring or re-queueing frames;
+- a FIN-bearing packet that is declared lost is retransmitted (riding the unacked final bytes or as a bare FIN) without spending fresh flow-control credit;
+- stream identities, scheduler entries and per-stream flow accounts are reclaimed only once both directions have reached a terminal state; a half-closed stream keeps its identity and credit.
+
 The transport is intentionally scoped to a private loopback product. It is not a secure Internet protocol: it has no cryptographic authentication, congestion controller, path MTU discovery or NAT traversal.
 

@@ -22,6 +22,10 @@ pub struct SendStream {
     retransmit: VecDeque<Range<u64>>,
     acked: RangeSet,
     fin_acked: bool,
+    /// Set when a FIN-bearing packet is declared lost and cleared once a fresh
+    /// FIN frame has been serialized, so a healthy FinSent stream does not
+    /// retransmit its FIN on every transmit opportunity.
+    fin_retransmit: bool,
     lifecycle: StreamLifecycle,
 }
 
@@ -35,6 +39,7 @@ impl SendStream {
             retransmit: VecDeque::new(),
             acked: RangeSet::with_limit(256),
             fin_acked: false,
+            fin_retransmit: false,
             lifecycle: StreamLifecycle::default(),
         }
     }
@@ -70,6 +75,7 @@ impl SendStream {
         !self.retransmit.is_empty()
             || self.pending_fresh_bytes() > 0
             || matches!(self.lifecycle.send, DirectionState::FinQueued { .. })
+            || self.fin_retransmit
     }
 
     pub fn prepare(
@@ -77,7 +83,7 @@ impl SendStream {
         maximum_payload: usize,
         fresh_credit: u64,
     ) -> Option<PreparedStreamFrame> {
-        if maximum_payload == 0 {
+        if maximum_payload == 0 || self.lifecycle.send.is_reset() {
             return None;
         }
         while let Some(range) = self.retransmit.pop_front() {
@@ -90,11 +96,16 @@ impl SendStream {
             if end < piece.end {
                 self.retransmit.push_front(end..piece.end);
             }
+            let attaches_fin = self.should_attach_fin(end);
+            if attaches_fin {
+                // The FIN rides this retransmitted tail; no bare FIN is needed.
+                self.fin_retransmit = false;
+            }
             return Some(PreparedStreamFrame {
                 frame: StreamFrame {
                     stream_id: self.id,
                     offset: piece.start,
-                    fin: self.should_attach_fin(end),
+                    fin: attaches_fin,
                     data: self.bytes(piece.start..end).to_vec(),
                 },
                 fresh_bytes: 0,
@@ -124,10 +135,16 @@ impl SendStream {
             });
         }
 
-        if matches!(self.lifecycle.send, DirectionState::FinQueued { .. }) {
+        if matches!(self.lifecycle.send, DirectionState::FinQueued { .. })
+            || (matches!(self.lifecycle.send, DirectionState::FinSent { .. })
+                && self.fin_retransmit)
+        {
             let final_size = self.lifecycle.send.final_size().unwrap_or(self.next_offset);
             if final_size == self.next_offset {
+                let retransmission =
+                    matches!(self.lifecycle.send, DirectionState::FinSent { .. });
                 let _ = self.lifecycle.mark_fin_sent();
+                self.fin_retransmit = false;
                 return Some(PreparedStreamFrame {
                     frame: StreamFrame {
                         stream_id: self.id,
@@ -136,7 +153,7 @@ impl SendStream {
                         data: Vec::new(),
                     },
                     fresh_bytes: 0,
-                    retransmission: false,
+                    retransmission,
                 });
             }
         }
@@ -155,6 +172,8 @@ impl SendStream {
         self.acked.insert(range)?;
         if fin {
             self.fin_acked = true;
+            // A late FIN ACK after a local reset must stay a no-op: the reset
+            // is the surviving terminal outcome for this direction.
             self.lifecycle.mark_fin_acked()?;
         }
         self.compact_acked_prefix();
@@ -162,6 +181,31 @@ impl SendStream {
     }
 
     pub fn on_lost(&mut self, range: Range<u64>, fin: bool) -> Result<()> {
+        // Once the send direction is reset there is nothing to retransmit;
+        // evidence about packets sent before the reset settles harmlessly.
+        if self.lifecycle.send.is_reset() {
+            return Ok(());
+        }
+        // A lost FIN must be retransmitted even when its packet carried no
+        // bytes (an empty range), so handle it before the empty-range return.
+        if fin {
+            let final_size = self
+                .lifecycle
+                .send
+                .final_size()
+                .unwrap_or_else(|| self.base_offset + self.buffer.len() as u64);
+            if final_size > self.base_offset {
+                let tail = self.acked.difference(self.base_offset..final_size);
+                for missing in tail {
+                    if !self.retransmit.iter().any(|queued| queued == &missing) {
+                        self.retransmit.push_back(missing);
+                    }
+                }
+            }
+            // Mark the FIN for retransmission even when the stream carries no
+            // bytes: prepare() then emits a bare FIN at the final size.
+            self.fin_retransmit = true;
+        }
         if range.start > range.end
             || range.end > self.base_offset + self.buffer.len() as u64
         {
@@ -179,22 +223,35 @@ impl SendStream {
                 self.retransmit.push_back(missing);
             }
         }
-        if fin && self.fin_acked {
-            self.retransmit.retain(|range| !range.is_empty());
-        }
         Ok(())
     }
 
     pub fn reset(&mut self, code: u64) -> Result<u64> {
-        let final_size = self.next_offset;
+        // The final size is the extent already advertised to the peer. Using
+        // next_offset here would shrink it whenever a queued FIN had not yet
+        // been serialized, which contradicts the FIN's immutable final size.
+        let final_size = self
+            .lifecycle
+            .send
+            .final_size()
+            .unwrap_or(self.next_offset);
         self.lifecycle.reset_send(code, final_size)?;
         self.buffer.truncate((final_size - self.base_offset) as usize);
         self.retransmit.clear();
+        self.fin_retransmit = false;
         Ok(final_size)
     }
 
     pub fn finished(&self) -> bool {
         self.lifecycle.send.terminal()
+    }
+
+    pub fn send_terminal(&self) -> bool {
+        self.lifecycle.send.terminal()
+    }
+
+    pub fn lifecycle(&self) -> &StreamLifecycle {
+        &self.lifecycle
     }
 
     pub fn final_size(&self) -> Option<u64> {
@@ -277,6 +334,76 @@ mod tests {
         let frame = stream.prepare(8, 8).unwrap();
         assert!(frame.frame.fin);
         stream.on_acked(0..1, true).unwrap();
+        assert!(stream.finished());
+    }
+
+    #[test]
+    fn lost_bare_fin_is_retransmitted_with_same_final_size() {
+        let mut stream = SendStream::new(4);
+        stream.finish().unwrap();
+        let first = stream.prepare(8, 8).unwrap();
+        assert!(first.frame.fin);
+        assert_eq!(first.frame.offset, 0);
+        assert!(!first.retransmission);
+        // The FIN-bearing packet is lost before any ACK arrives.
+        stream.on_lost(0..0, true).unwrap();
+        assert!(stream.has_pending());
+        let retry = stream.prepare(8, 8).unwrap();
+        assert!(retry.frame.fin);
+        assert!(retry.retransmission);
+        assert_eq!(retry.frame.offset, 0);
+        assert_eq!(retry.fresh_bytes, 0);
+        stream.on_acked(0..0, true).unwrap();
+        assert!(stream.finished());
+    }
+
+    #[test]
+    fn lost_fin_with_data_requeues_unacked_tail_and_fin() {
+        let mut stream = SendStream::new(5);
+        stream.write(b"abcdefgh").unwrap();
+        stream.finish().unwrap();
+        let frame = stream.prepare(8, 8).unwrap();
+        assert!(frame.frame.fin);
+        stream.on_acked(0..4, false).unwrap();
+        stream.on_lost(0..8, true).unwrap();
+        let retry = stream.prepare(8, 0).unwrap();
+        assert_eq!(retry.frame.offset, 4);
+        assert_eq!(retry.frame.data, b"efgh");
+        assert!(retry.frame.fin);
+        assert!(retry.retransmission);
+    }
+
+    #[test]
+    fn reset_after_queued_fin_keeps_fin_final_size() {
+        let mut stream = SendStream::new(6);
+        stream.write(b"abc").unwrap();
+        let final_size = stream.finish().unwrap();
+        assert_eq!(final_size, 3);
+        // No frame was prepared yet, so next_offset is still zero.
+        let reset_size = stream.reset(7).unwrap();
+        assert_eq!(reset_size, 3);
+        assert_eq!(stream.final_size(), Some(3));
+        // A reset that contradicts the advertised final size is rejected.
+        assert!(matches!(
+            stream.lifecycle.reset_send(8, 2),
+            Err(ProtocolError::FinalSizeChanged { .. })
+        ));
+        // Repeating the same reset settles without changing the outcome.
+        stream.reset(7).unwrap();
+        assert!(stream.lifecycle.send.is_reset());
+    }
+
+    #[test]
+    fn post_reset_ack_and_loss_evidence_is_idempotent() {
+        let mut stream = SendStream::new(7);
+        stream.write(b"abc").unwrap();
+        let prepared = stream.prepare(3, 3).unwrap();
+        stream.reset(1).unwrap();
+        assert!(stream.prepare(8, 8).is_none());
+        stream
+            .on_acked(prepared.frame.offset..prepared.frame.offset + 3, false)
+            .unwrap();
+        stream.on_lost(0..3, true).unwrap();
         assert!(stream.finished());
     }
 }

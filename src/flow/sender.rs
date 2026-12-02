@@ -137,6 +137,17 @@ impl ConnectionSendFlow {
                 .unwrap_or(self.initial_stream_maximum),
         )
     }
+
+    /// Drops the per-stream send account once both directions of the stream
+    /// have reached a terminal state. The connection-level account is retained
+    /// because its committed frontier is an irreversible absolute offset.
+    pub fn reclaim_stream(&mut self, stream_id: u64) {
+        self.streams.remove(&stream_id);
+    }
+
+    pub fn tracked_stream_count(&self) -> usize {
+        self.streams.len()
+    }
 }
 
 #[cfg(test)]

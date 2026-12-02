@@ -56,6 +56,8 @@ impl RecvStream {
     }
 
     pub fn ingest(&mut self, offset: u64, data: &[u8], fin: bool) -> Result<ReceiveReport> {
+        // A reset is terminal for this direction; frames retransmitted after it
+        // are dropped without disturbing the recorded reset or other streams.
         if let Some((code, _)) = self.reset {
             return Err(ProtocolError::StreamReset {
                 stream_id: self.id,
@@ -84,10 +86,18 @@ impl RecvStream {
             }
             self.final_size = Some(end);
         }
-
         self.validate_overlaps(offset, data)?;
         let clipped_start = offset.max(self.read_offset);
         if clipped_start >= end {
+            // Even a fully duplicate/already-read frame can carry the FIN (for
+            // example a bare FIN retransmitted after the data was consumed).
+            // Record it in the lifecycle before returning the duplicate report.
+            if fin {
+                self.lifecycle.receive_fin(
+                    end,
+                    self.read_offset >= end,
+                )?;
+            }
             return Ok(ReceiveReport {
                 unique_bytes: 0,
                 duplicate_bytes: data.len() as u64,
@@ -179,6 +189,22 @@ impl RecvStream {
             });
         }
         let highest_observed = self.received.last_end().unwrap_or(self.read_offset);
+
+        // A duplicate reset for an already reset direction is idempotent and
+        // must keep reporting the same credit delta (zero on repeat).
+        if let Some((existing_code, existing_size)) = self.reset {
+            if existing_code == code && existing_size == final_size {
+                return Ok(0);
+            }
+        }
+
+        // A cleanly finished delivery is the surviving result: keep every byte
+        // the application already received and leave the Finished lifecycle
+        // state untouched.
+        if self.lifecycle.receive.is_finished() {
+            return Ok(0);
+        }
+
         self.final_size = Some(final_size);
         self.reset = Some((code, final_size));
         self.fragments.clear();
@@ -189,6 +215,14 @@ impl RecvStream {
 
     pub fn finished(&self) -> bool {
         matches!(self.lifecycle.receive, DirectionState::Finished { .. })
+    }
+
+    pub fn receive_terminal(&self) -> bool {
+        self.lifecycle.receive.terminal()
+    }
+
+    pub fn lifecycle(&self) -> &StreamLifecycle {
+        &self.lifecycle
     }
 
     pub fn reset_code(&self) -> Option<u64> {
@@ -289,6 +323,108 @@ mod tests {
             stream.ingest(2, b"XX", false),
             Err(ProtocolError::ConflictingData { .. })
         ));
+    }
+
+    #[test]
+    fn duplicate_fin_preserves_final_size_and_delivers_all_bytes() {
+        let mut stream = RecvStream::new(4, 16, 1024);
+        stream.ingest(0, b"abc", true).unwrap();
+        assert_eq!(stream.final_size(), Some(3));
+        // A retransmitted FIN, with or without trailing bytes, is accepted.
+        stream.ingest(3, b"", true).unwrap();
+        stream.ingest(0, b"abc", true).unwrap();
+        assert_eq!(stream.read(10).unwrap(), b"abc");
+        assert!(stream.finished());
+        // A FIN claiming another size must still fail.
+        assert!(matches!(
+            stream.ingest(3, b"x", true),
+            Err(ProtocolError::FinalSizeChanged { .. })
+        ));
+    }
+
+    #[test]
+    fn reset_after_full_delivery_keeps_finished_bytes() {
+        let mut stream = RecvStream::new(5, 16, 1024);
+        stream.ingest(0, b"abcdef", true).unwrap();
+        assert_eq!(stream.read(10).unwrap(), b"abcdef");
+        assert!(stream.finished());
+        // A racing RESET_STREAM at the same final size cannot wipe the result.
+        let credit = stream.reset(7, 6).unwrap();
+        assert_eq!(credit, 0);
+        assert!(stream.finished());
+        assert_eq!(stream.reset_code(), None);
+        assert!(stream.read(10).unwrap().is_empty());
+        // A contradictory reset is still a protocol error.
+        assert!(matches!(
+            stream.reset(7, 9),
+            Err(ProtocolError::FinalSizeChanged { .. })
+        ));
+    }
+
+    #[test]
+    fn duplicate_reset_is_idempotent_and_data_frames_are_rejected() {
+        let mut stream = RecvStream::new(6, 16, 1024);
+        stream.ingest(0, b"ab", false).unwrap();
+        let first = stream.reset(4, 10).unwrap();
+        assert_eq!(first, 8);
+        let second = stream.reset(4, 10).unwrap();
+        assert_eq!(second, 0);
+        assert_eq!(stream.reset_code(), Some(4));
+        assert!(matches!(
+            stream.ingest(2, b"cd", false),
+            Err(ProtocolError::StreamReset { code: 4, .. })
+        ));
+        assert!(matches!(
+            stream.read(10),
+            Err(ProtocolError::StreamReset { code: 4, .. })
+        ));
+    }
+
+    #[test]
+    fn fin_after_reset_does_not_resurrect_the_stream() {
+        let mut stream = RecvStream::new(7, 16, 1024);
+        stream.reset(5, 4).unwrap();
+        stream.ingest(0, b"abcd", true).unwrap_err();
+        assert!(stream.receive_terminal());
+        assert_eq!(stream.reset_code(), Some(5));
+    }
+
+    #[test]
+    fn half_closed_receive_still_accepts_in_order_data_after_fin_seen() {
+        let mut stream = RecvStream::new(8, 16, 1024);
+        stream.ingest(2, b"cdef", true).unwrap();
+        assert!(!stream.finished());
+        stream.ingest(0, b"ab", false).unwrap();
+        assert_eq!(stream.read(10).unwrap(), b"abcdef");
+        assert!(stream.finished());
+    }
+
+    #[test]
+    fn fin_in_separate_frame_drives_lifecycle_to_finished() {
+        // The common half-close shape: data frames first, a bare FIN frame last.
+        let mut stream = RecvStream::new(9, 16, 1024);
+        stream.ingest(0, b"r", false).unwrap();
+        assert!(!stream.receive_terminal());
+        stream.ingest(1, b"", true).unwrap();
+        assert_eq!(
+            stream.lifecycle().receive,
+            DirectionState::FinSent { final_size: 1 }
+        );
+        assert_eq!(stream.read(64).unwrap(), b"r");
+        assert!(stream.finished());
+        assert!(stream.receive_terminal());
+    }
+
+    #[test]
+    fn retransmitted_bare_fin_after_data_consumed_still_finishes() {
+        let mut stream = RecvStream::new(10, 16, 1024);
+        stream.ingest(0, b"abc", false).unwrap();
+        assert_eq!(stream.read(64).unwrap(), b"abc");
+        // The original FIN packet was lost and only its bare retransmission
+        // reaches us after every byte was already delivered.
+        stream.ingest(3, b"", true).unwrap();
+        assert!(stream.finished());
+        assert_eq!(stream.final_size(), Some(3));
     }
 }
 

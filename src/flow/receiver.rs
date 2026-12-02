@@ -162,6 +162,17 @@ impl ReceiveCredit {
     pub fn consumed_bytes(&self) -> u64 {
         self.connection_consumed
     }
+
+    /// Drops the per-stream receive account after the stream is fully reclaimed.
+    /// Connection-wide unique/consumed counters stay in place: they anchor the
+    /// absolute MAX_DATA frontier and must never move backwards.
+    pub fn reclaim_stream(&mut self, stream_id: u64) {
+        self.streams.remove(&stream_id);
+    }
+
+    pub fn tracked_stream_count(&self) -> usize {
+        self.streams.len()
+    }
 }
 
 #[cfg(test)]
